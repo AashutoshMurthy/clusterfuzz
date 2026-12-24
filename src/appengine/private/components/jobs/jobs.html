@@ -83,6 +83,44 @@
         display: block;
       }
 
+      .filters-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+        align-items: flex-end;
+        margin-top: 8px;
+      }
+
+      .filter-dropdown {
+        padding: 0;
+        width: 200px;
+      }
+
+      .filter-listbox {
+        max-height: 300px;
+        overflow-y: auto;
+        min-width: 220px;
+      }
+
+      .filter-actions {
+        display: flex;
+        justify-content: flex-end;
+        padding: 4px 8px;
+        border-bottom: 1px solid #eee;
+      }
+
+      .clear-filter-btn {
+        font-size: 12px;
+        min-width: 0;
+        padding: 4px 8px;
+        margin: 0;
+      }
+
+      .clear-all-btn {
+        height: 36px;
+        margin-bottom: 8px;
+      }
+
       :root {
         --paper-input-container-input-color: var(--primary-text-color);
       }
@@ -267,8 +305,224 @@
       <div class="body">
         <paper-input class="search-box" label="Enter search string here" type="text" value="{{params.q}}" on-input="searchInputTimeout" on-keyup="searchButtonPressed">
           <iron-icon icon="icons:search" slot="prefix"></iron-icon>
-          <iron-icon icon="icons:help-outline" title="Search with keywords in job name or project name." slot="suffix"></iron-icon>
+          <iron-icon icon="icons:help-outline" title="Search with keywords in job name or project name, or use filters like platform:ANDROID, project:android, template:libfuzzer, base_os_version:ubuntu-24-04, fuzzer:libFuzzer." slot="suffix"></iron-icon>
         </paper-input>
+        <div class="filters-row">
+          <paper-menu-button class="filter-dropdown dropdown-filter" no-animations="true" ignore-select="true" noink>
+            <div slot="dropdown-trigger">
+              <paper-input
+                  readonly
+                  always-float-label
+                  label="Platform"
+                  value="[[formatPlatformSummary(selectedPlatforms.*, fieldValues.platforms)]]"
+                  title="[[formatFilterTitle(selectedPlatforms.*)]]">
+                <iron-icon icon="paper-dropdown-menu:arrow-drop-down" suffix slot="suffix"></iron-icon>
+              </paper-input>
+            </div>
+            <multi-listbox
+                class="filter-listbox"
+                slot="dropdown-content"
+                multi
+                attr-for-selected="val"
+                value="{{selectedPlatforms}}"
+                selected-attribute="checked">
+              <paper-input
+                  autofocus
+                  label="Search platforms"
+                  value="{{platformFilterKey}}"
+                  on-tap="stopEventPropagation"
+                  on-keydown="stopEventPropagation"
+                  on-keyup="stopEventPropagation"
+                  no-label-float>
+                <iron-icon icon="icons:search" slot="prefix"></iron-icon>
+                <iron-icon icon="icons:clear" slot="suffix" on-click="clearFilterSearchInput"></iron-icon>
+              </paper-input>
+              <div class="filter-actions" on-tap="stopEventPropagation">
+                <paper-button class="clear-filter-btn" on-tap="clearSingleFilter" data-filter="platform">Clear</paper-button>
+              </div>
+              <template is="dom-repeat" items="[[fieldValues.platforms]]" filter="{{onPlatformMatch(platformFilterKey)}}">
+                <paper-checkbox class="job-checkbox" val="[[item.name]]">
+                  [[item.display_name]]
+                </paper-checkbox>
+              </template>
+            </multi-listbox>
+          </paper-menu-button>
+
+          <template is="dom-if" if="[[hasOptions(fieldValues.projects)]]">
+            <paper-menu-button class="filter-dropdown dropdown-filter" no-animations="true" ignore-select="true" noink>
+              <div slot="dropdown-trigger">
+                <paper-input
+                    readonly
+                    always-float-label
+                    label="Project"
+                    value="[[formatFilterSummary(selectedProjects.*)]]"
+                    title="[[formatFilterTitle(selectedProjects.*)]]">
+                  <iron-icon icon="paper-dropdown-menu:arrow-drop-down" suffix slot="suffix"></iron-icon>
+                </paper-input>
+              </div>
+              <multi-listbox
+                  class="filter-listbox"
+                  slot="dropdown-content"
+                  multi
+                  attr-for-selected="val"
+                  value="{{selectedProjects}}"
+                  selected-attribute="checked">
+                <paper-input
+                    autofocus
+                    label="Search projects"
+                    value="{{projectFilterKey}}"
+                    on-tap="stopEventPropagation"
+                    on-keydown="stopEventPropagation"
+                    on-keyup="stopEventPropagation"
+                    no-label-float>
+                  <iron-icon icon="icons:search" slot="prefix"></iron-icon>
+                  <iron-icon icon="icons:clear" slot="suffix" on-click="clearFilterSearchInput"></iron-icon>
+                </paper-input>
+                <div class="filter-actions" on-tap="stopEventPropagation">
+                  <paper-button class="clear-filter-btn" on-tap="clearSingleFilter" data-filter="project">Clear</paper-button>
+                </div>
+                <template is="dom-repeat" items="[[fieldValues.projects]]" filter="{{onFilterMatch(projectFilterKey)}}">
+                  <paper-checkbox class="job-checkbox" val="[[item]]">
+                    [[item]]
+                  </paper-checkbox>
+                </template>
+              </multi-listbox>
+            </paper-menu-button>
+          </template>
+
+          <template is="dom-if" if="[[hasOptions(fieldValues.templates)]]">
+            <paper-menu-button class="filter-dropdown dropdown-filter" no-animations="true" ignore-select="true" noink>
+              <div slot="dropdown-trigger">
+                <paper-input
+                    readonly
+                    always-float-label
+                    label="Template"
+                    value="[[formatFilterSummary(selectedTemplates.*)]]"
+                    title="[[formatFilterTitle(selectedTemplates.*)]]">
+                  <iron-icon icon="paper-dropdown-menu:arrow-drop-down" suffix slot="suffix"></iron-icon>
+                </paper-input>
+              </div>
+              <multi-listbox
+                  class="filter-listbox"
+                  slot="dropdown-content"
+                  multi
+                  attr-for-selected="val"
+                  value="{{selectedTemplates}}"
+                  selected-attribute="checked">
+                <paper-input
+                    autofocus
+                    label="Search templates"
+                    value="{{templateFilterKey}}"
+                    on-tap="stopEventPropagation"
+                    on-keydown="stopEventPropagation"
+                    on-keyup="stopEventPropagation"
+                    no-label-float>
+                  <iron-icon icon="icons:search" slot="prefix"></iron-icon>
+                  <iron-icon icon="icons:clear" slot="suffix" on-click="clearFilterSearchInput"></iron-icon>
+                </paper-input>
+                <div class="filter-actions" on-tap="stopEventPropagation">
+                  <paper-button class="clear-filter-btn" on-tap="clearSingleFilter" data-filter="template">Clear</paper-button>
+                </div>
+                <template is="dom-repeat" items="[[fieldValues.templates]]" filter="{{onFilterMatch(templateFilterKey)}}">
+                  <paper-checkbox class="job-checkbox" val="[[item]]">
+                    [[item]]
+                  </paper-checkbox>
+                </template>
+              </multi-listbox>
+            </paper-menu-button>
+          </template>
+
+          <template is="dom-if" if="[[hasOptions(fieldValues.base_os_versions)]]">
+            <paper-menu-button class="filter-dropdown dropdown-filter" no-animations="true" ignore-select="true" noink>
+              <div slot="dropdown-trigger">
+                <paper-input
+                    readonly
+                    always-float-label
+                    label="Base OS version"
+                    value="[[formatFilterSummary(selectedBaseOsVersions.*)]]"
+                    title="[[formatFilterTitle(selectedBaseOsVersions.*)]]">
+                  <iron-icon icon="paper-dropdown-menu:arrow-drop-down" suffix slot="suffix"></iron-icon>
+                </paper-input>
+              </div>
+              <multi-listbox
+                  class="filter-listbox"
+                  slot="dropdown-content"
+                  multi
+                  attr-for-selected="val"
+                  value="{{selectedBaseOsVersions}}"
+                  selected-attribute="checked">
+                <paper-input
+                    autofocus
+                    label="Search base OS versions"
+                    value="{{baseOsVersionFilterKey}}"
+                    on-tap="stopEventPropagation"
+                    on-keydown="stopEventPropagation"
+                    on-keyup="stopEventPropagation"
+                    no-label-float>
+                  <iron-icon icon="icons:search" slot="prefix"></iron-icon>
+                  <iron-icon icon="icons:clear" slot="suffix" on-click="clearFilterSearchInput"></iron-icon>
+                </paper-input>
+                <div class="filter-actions" on-tap="stopEventPropagation">
+                  <paper-button class="clear-filter-btn" on-tap="clearSingleFilter" data-filter="base_os_version">Clear</paper-button>
+                </div>
+                <template is="dom-repeat" items="[[fieldValues.base_os_versions]]" filter="{{onFilterMatch(baseOsVersionFilterKey)}}">
+                  <paper-checkbox class="job-checkbox" val="[[item]]">
+                    [[item]]
+                  </paper-checkbox>
+                </template>
+              </multi-listbox>
+            </paper-menu-button>
+          </template>
+
+          <template is="dom-if" if="[[hasOptions(fieldValues.fuzzers)]]">
+            <paper-menu-button class="filter-dropdown dropdown-filter" no-animations="true" ignore-select="true" noink>
+              <div slot="dropdown-trigger">
+                <paper-input
+                    readonly
+                    always-float-label
+                    label="Fuzzer"
+                    value="[[formatFilterSummary(selectedFuzzers.*)]]"
+                    title="[[formatFilterTitle(selectedFuzzers.*)]]">
+                  <iron-icon icon="paper-dropdown-menu:arrow-drop-down" suffix slot="suffix"></iron-icon>
+                </paper-input>
+              </div>
+              <multi-listbox
+                  class="filter-listbox"
+                  slot="dropdown-content"
+                  multi
+                  attr-for-selected="val"
+                  value="{{selectedFuzzers}}"
+                  selected-attribute="checked">
+                <paper-input
+                    autofocus
+                    label="Search fuzzers"
+                    value="{{fuzzerFilterKey}}"
+                    on-tap="stopEventPropagation"
+                    on-keydown="stopEventPropagation"
+                    on-keyup="stopEventPropagation"
+                    no-label-float>
+                  <iron-icon icon="icons:search" slot="prefix"></iron-icon>
+                  <iron-icon icon="icons:clear" slot="suffix" on-click="clearFilterSearchInput"></iron-icon>
+                </paper-input>
+                <div class="filter-actions" on-tap="stopEventPropagation">
+                  <paper-button class="clear-filter-btn" on-tap="clearSingleFilter" data-filter="fuzzer">Clear</paper-button>
+                </div>
+                <template is="dom-repeat" items="[[fieldValues.fuzzers]]" filter="{{onFilterMatch(fuzzerFilterKey)}}">
+                  <paper-checkbox class="job-checkbox" val="[[item]]">
+                    [[item]]
+                  </paper-checkbox>
+                </template>
+              </multi-listbox>
+            </paper-menu-button>
+          </template>
+
+          <paper-button
+              class="clear-all-btn"
+              hidden$="[[!hasActiveFilters(selectedPlatforms.*, selectedProjects.*, selectedTemplates.*, selectedBaseOsVersions.*, selectedFuzzers.*, params.q)]]"
+              on-tap="clearAllFilters">
+            Clear filters
+          </paper-button>
+        </div>
       </div>
     </div>
     <paginated-list
@@ -379,12 +633,42 @@
           result: Object,
           templates: Array,
           fieldValues: Object,
-          params: Object,
+          params: {
+            type: Object,
+            value: () => ({}),
+            observer: '_onParamsChanged',
+          },
           paramKeys: {
             type: Array,
-            value: [
-              'page', 'q'
-            ]
+            value: () => [
+              'page',
+              'q',
+              'platform',
+              'project',
+              'template',
+              'base_os_version',
+              'fuzzer',
+            ],
+          },
+          selectedPlatforms: {
+            type: Array,
+            value: () => [],
+          },
+          selectedProjects: {
+            type: Array,
+            value: () => [],
+          },
+          selectedTemplates: {
+            type: Array,
+            value: () => [],
+          },
+          selectedBaseOsVersions: {
+            type: Array,
+            value: () => [],
+          },
+          selectedFuzzers: {
+            type: Array,
+            value: () => [],
           },
           response: Object,
           loading: {
@@ -399,6 +683,231 @@
             type: Number,
             value: 0
           },
+        };
+      }
+
+      static get observers() {
+        return [
+          '_onFilterValuesChanged("platform", selectedPlatforms.*)',
+          '_onFilterValuesChanged("project", selectedProjects.*)',
+          '_onFilterValuesChanged("template", selectedTemplates.*)',
+          '_onFilterValuesChanged("base_os_version", selectedBaseOsVersions.*)',
+          '_onFilterValuesChanged("fuzzer", selectedFuzzers.*)',
+        ];
+      }
+
+      ready() {
+        super.ready();
+        this._syncingFilters = true;
+        try {
+          if (!this.params) {
+            this.params = {};
+          }
+          this.paramKeys.forEach((key) => {
+            if (!this.params[key]) {
+              this.set(`params.${key}`, '');
+            }
+          });
+          this._syncSelectedFiltersFromParams();
+          this.$.paginatedList.init();
+        } finally {
+          this._syncingFilters = false;
+          this._isReady = true;
+        }
+      }
+
+      _filterPropertyForKey(paramKey) {
+        const mapping = {
+          'platform': 'selectedPlatforms',
+          'project': 'selectedProjects',
+          'template': 'selectedTemplates',
+          'base_os_version': 'selectedBaseOsVersions',
+          'fuzzer': 'selectedFuzzers',
+        };
+        return mapping[paramKey];
+      }
+
+      _parseParamList(rawValue, uppercase) {
+        if (!rawValue) {
+          return [];
+        }
+        const parts = Array.isArray(rawValue)
+          ? rawValue
+          : String(rawValue).split(',');
+        const seen = new Set();
+        const result = [];
+        parts.forEach((part) => {
+          let val = String(part || '').trim();
+          if (!val) {
+            return;
+          }
+          if (uppercase) {
+            val = val.toUpperCase();
+          }
+          if (!seen.has(val)) {
+            seen.add(val);
+            result.push(val);
+          }
+        });
+        return result;
+      }
+
+      _syncSelectedFiltersFromParams() {
+        const params = this.params || {};
+        this.set('selectedPlatforms',
+            this._parseParamList(params.platform, true));
+        this.set('selectedProjects',
+            this._parseParamList(params.project, false));
+        this.set('selectedTemplates',
+            this._parseParamList(params.template, false));
+        this.set('selectedBaseOsVersions',
+            this._parseParamList(params.base_os_version, false));
+        this.set('selectedFuzzers',
+            this._parseParamList(params.fuzzer, false));
+      }
+
+      _onParamsChanged() {
+        this._syncingFilters = true;
+        try {
+          this._syncSelectedFiltersFromParams();
+        } finally {
+          this._syncingFilters = false;
+        }
+      }
+
+      _onFilterValuesChanged(paramKey, changeRecord) {
+        if (!this._isReady || this._syncingFilters) {
+          return;
+        }
+        const values = (changeRecord && changeRecord.base) || [];
+        const nextValue = values.join(',');
+        const currentValue = (this.params && this.params[paramKey]) || '';
+        if (nextValue === currentValue) {
+          return;
+        }
+        this.set(`params.${paramKey}`, nextValue);
+        this.resetPageAndSearch();
+      }
+
+      hasOptions(options) {
+        return Array.isArray(options) && options.length > 0;
+      }
+
+      hasActiveFilters(platforms, projects, templates, baseOsVersions, fuzzers, q) {
+        const arrays = [
+          platforms && platforms.base,
+          projects && projects.base,
+          templates && templates.base,
+          baseOsVersions && baseOsVersions.base,
+          fuzzers && fuzzers.base,
+        ];
+        if (arrays.some((arr) => arr && arr.length > 0)) {
+          return true;
+        }
+        return Boolean(q && q.trim());
+      }
+
+      formatFilterSummary(changeRecord) {
+        const values = (changeRecord && changeRecord.base) || [];
+        if (values.length === 0) {
+          return 'All';
+        }
+        if (values.length === 1) {
+          return values[0];
+        }
+        return `${values[0]} +${values.length - 1}`;
+      }
+
+      formatPlatformSummary(changeRecord, platforms) {
+        const values = (changeRecord && changeRecord.base) || [];
+        if (values.length === 0) {
+          return 'All';
+        }
+        const displayByName = {};
+        (platforms || []).forEach((p) => {
+          displayByName[p.name] = p.display_name;
+        });
+        const firstLabel = displayByName[values[0]] || values[0];
+        if (values.length === 1) {
+          return firstLabel;
+        }
+        return `${firstLabel} +${values.length - 1}`;
+      }
+
+      formatFilterTitle(changeRecord) {
+        const values = (changeRecord && changeRecord.base) || [];
+        if (values.length === 0) {
+          return 'All';
+        }
+        return values.join(', ');
+      }
+
+      clearFilterSearchInput(ev) {
+        ev.stopPropagation();
+        const searchBox = ev.target.parentNode;
+        searchBox.value = '';
+        if (searchBox.$ && searchBox.$.input) {
+          searchBox.$.input.focus();
+        }
+      }
+
+      clearSingleFilter(ev) {
+        ev.stopPropagation();
+        const filterKey = ev.currentTarget.dataset.filter;
+        const prop = this._filterPropertyForKey(filterKey);
+        if (!prop) {
+          return;
+        }
+        this._syncingFilters = true;
+        try {
+          this.set(prop, []);
+          this.set(`params.${filterKey}`, '');
+        } finally {
+          this._syncingFilters = false;
+        }
+        this.resetPageAndSearch();
+      }
+
+      clearAllFilters() {
+        this._syncingFilters = true;
+        try {
+          this.set('selectedPlatforms', []);
+          this.set('selectedProjects', []);
+          this.set('selectedTemplates', []);
+          this.set('selectedBaseOsVersions', []);
+          this.set('selectedFuzzers', []);
+          this.set('params.platform', '');
+          this.set('params.project', '');
+          this.set('params.template', '');
+          this.set('params.base_os_version', '');
+          this.set('params.fuzzer', '');
+          this.set('params.q', '');
+        } finally {
+          this._syncingFilters = false;
+        }
+        this.resetPageAndSearch();
+      }
+
+      onFilterMatch(key) {
+        if (!key) {
+          return null;
+        }
+        const lowerKey = String(key).toLowerCase();
+        return function(item) {
+          return String(item).toLowerCase().indexOf(lowerKey) !== -1;
+        };
+      }
+
+      onPlatformMatch(key) {
+        if (!key) {
+          return null;
+        }
+        const lowerKey = String(key).toLowerCase();
+        return function(item) {
+          return (
+            item.name.toLowerCase().indexOf(lowerKey) !== -1 ||
+            item.display_name.toLowerCase().indexOf(lowerKey) !== -1
+          );
         };
       }
 
@@ -450,6 +959,7 @@
       }
       
       paramsModified(ev) {
+        this._onParamsChanged();
         this.search();
       }
 

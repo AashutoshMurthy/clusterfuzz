@@ -587,6 +587,21 @@ indexes:
 
 - kind: Job
   properties:
+    - name: platform
+    - name: name
+
+- kind: Job
+  properties:
+    - name: templates
+    - name: name
+
+- kind: Job
+  properties:
+    - name: base_os_version
+    - name: name
+
+- kind: Job
+  properties:
     - name: keywords
     - name: name
 

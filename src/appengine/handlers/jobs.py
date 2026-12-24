@@ -13,6 +13,8 @@
 # limitations under the License.
 """Manage job types."""
 
+import heapq
+
 from flask import request
 from google.cloud import ndb
 
@@ -21,6 +23,7 @@ from clusterfuzz._internal.config import local_config
 from clusterfuzz._internal.datastore import data_handler
 from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.datastore import ndb_utils
+from clusterfuzz._internal.datastore import search_tokenizer
 from clusterfuzz._internal.fuzzing import fuzzer_selection
 from clusterfuzz._internal.google_cloud_utils import blobs
 from clusterfuzz._internal.google_cloud_utils import storage
@@ -37,10 +40,16 @@ PAGE_SIZE = 10
 MORE_LIMIT = 50 - PAGE_SIZE  # exactly 5 pages
 DEFAULT_TEST_TIMEOUT = 10  # Matches TEST_TIMEOUT in bot/env.yaml.
 TIMEOUT_RESERVE_ENV_VAR = 'TEST_TIMEOUT_RESERVE_FOR_STARTUP_AND_REPORTING'
+MAX_UNION_SUBQUERIES = 16
+MAX_IN_QUERY_SIZE = 30
 
-FILTERS = [
-    filters.Keyword([], 'keywords', 'q'),
-]
+# Tuple of (param_key, Job model property name, normalize to uppercase).
+JOB_PROPERTY_FILTERS = (
+    ('platform', 'platform', True),
+    ('project', 'project', False),
+    ('template', 'templates', False),
+    ('base_os_version', 'base_os_version', False),
+)
 
 
 def _validate_timeout_reserve_environment(env, default_test_timeout=None):
@@ -147,12 +156,190 @@ def get_queues():
   return queues
 
 
-def _job_to_dict(job):
+def _format_platform_display_name(platform):
+  """Return a human-readable display name for a platform or subqueue."""
+  if platform in tasks.TASK_QUEUE_DISPLAY_NAMES:
+    return tasks.TASK_QUEUE_DISPLAY_NAMES[platform]
+
+  if tasks.SUBQUEUE_IDENTIFIER in platform:
+    base_platform, subqueue = platform.split(tasks.SUBQUEUE_IDENTIFIER, 1)
+    base_display = tasks.TASK_QUEUE_DISPLAY_NAMES.get(base_platform,
+                                                      base_platform)
+    return f'{base_display}: {subqueue}'
+
+  return platform
+
+
+def get_filter_platforms():
+  """Return list of all platforms (including subqueues) for filtering."""
+  platform_names = set(tasks.TASK_QUEUE_DISPLAY_NAMES.keys())
+  for job in data_types.Job.query(
+      projection=[data_types.Job.platform], distinct=True):
+    if job.platform:
+      platform_names.add(job.platform)
+
+  platforms = [{
+      'name': name,
+      'display_name': _format_platform_display_name(name),
+  } for name in platform_names]
+  platforms.sort(key=lambda p: p['display_name'].lower())
+  return platforms
+
+
+def _parse_multi_value(raw_value, uppercase=False):
+  """Parse a comma-separated string or sequence into unique stripped values."""
+  if not raw_value:
+    return []
+
+  if isinstance(raw_value, str):
+    parts = raw_value.split(',')
+  elif isinstance(raw_value, (list, tuple, set)):
+    parts = []
+    for item in raw_value:
+      if item is not None:
+        parts.extend(str(item).split(','))
+  else:
+    parts = str(raw_value).split(',')
+
+  values = []
+  seen = set()
+  for part in parts:
+    val = part.strip()
+    if not val:
+      continue
+    if uppercase:
+      val = val.upper()
+    if val not in seen:
+      seen.add(val)
+      values.append(val)
+  return values
+
+
+def _combine_filter_values(param_values, keyword_values):
+  """Combine top-level param values and keyword-extracted values with AND."""
+  if param_values and keyword_values:
+    keyword_set = set(keyword_values)
+    return [v for v in param_values if v in keyword_set]
+  if param_values:
+    return param_values
+  if keyword_values:
+    return keyword_values
+  return None
+
+
+def _extract_filters(params):
+  """Extract keyword tokens, Job property filters, and fuzzer filter values."""
+  keyword_query = params.get('q') or ''
+  if not isinstance(keyword_query, str):
+    keyword_query = str(keyword_query)
+
+  field_filters = {}
+  for param_key, model_field, uppercase in JOB_PROPERTY_FILTERS:
+    keyword_query, raw_kw = filters.extract_keyword_field(
+        keyword_query, param_key)
+    param_vals = _parse_multi_value(params.get(param_key), uppercase=uppercase)
+    kw_vals = _parse_multi_value(raw_kw, uppercase=uppercase)
+    field_filters[model_field] = _combine_filter_values(param_vals, kw_vals)
+
+  keyword_query, raw_fuzzer_kw = filters.extract_keyword_field(
+      keyword_query, 'fuzzer')
+  fuzzer_param_vals = _parse_multi_value(params.get('fuzzer'))
+  fuzzer_kw_vals = _parse_multi_value(raw_fuzzer_kw)
+  fuzzer_values = _combine_filter_values(fuzzer_param_vals, fuzzer_kw_vals)
+
+  keywords = []
+  for token in keyword_query.split(' '):
+    prepared = search_tokenizer.prepare_search_keyword(token)
+    if prepared:
+      keywords.append(prepared)
+
+  return keywords, field_filters, fuzzer_values
+
+
+def _get_fuzzer_job_names(fuzzer_names):
+  """Return the set of job names associated with any of |fuzzer_names|."""
+  allowed_job_names = set()
+  for i in range(0, len(fuzzer_names), MAX_IN_QUERY_SIZE):
+    chunk = fuzzer_names[i:i + MAX_IN_QUERY_SIZE]
+    fuzzer_query = data_types.Fuzzer.query(data_types.Fuzzer.name.IN(chunk))
+    for fuzzer in ndb_utils.get_all_from_query(fuzzer_query):
+      if fuzzer.jobs:
+        allowed_job_names.update(fuzzer.jobs)
+  return allowed_job_names
+
+
+def _matches_post_filters(job, post_filters):
+  """Return True if |job| satisfies all in-memory |post_filters|."""
+  for field, allowed_values in post_filters:
+    if field == 'templates':
+      if not any(t in allowed_values for t in (job.templates or ())):
+        return False
+    elif getattr(job, field) not in allowed_values:
+      return False
+  return True
+
+
+def _fetch_filtered_page(query,
+                         page,
+                         page_size,
+                         more_limit,
+                         allowed_job_names=None,
+                         post_filters=None):
+  """Stream sorted Datastore queries with in-memory filtering and pagination."""
+  page = max(page, 1)
+  offset = (page - 1) * page_size
+  max_total_count = offset + page_size + more_limit
+
+  # pylint: disable=protected-access
+  flat_queries = query.key_query.flatten()
+  projection = None if post_filters else ['name']
+  iterators = [
+      q.to_datastore_query().iter(projection=projection) for q in flat_queries
+  ]
+  merged = heapq.merge(
+      *iterators, key=lambda item: (item.name or '', item.key.id()))
+
+  seen_ids = set()
+  matched = []
+  for item in merged:
+    item_id = item.key.id()
+    if item_id in seen_ids:
+      continue
+    seen_ids.add(item_id)
+
+    if allowed_job_names is not None and item.name not in allowed_job_names:
+      continue
+    if post_filters and not _matches_post_filters(item, post_filters):
+      continue
+
+    matched.append(item)
+    if len(matched) > max_total_count:
+      break
+
+  has_more = len(matched) > max_total_count
+  total_items = min(len(matched), max_total_count)
+  total_pages = total_items // page_size
+  if (total_items % page_size) > 0:
+    total_pages += 1
+
+  page_slice = matched[offset:offset + page_size]
+  if projection is not None and page_slice:
+    items = [
+        item for item in ndb.get_multi([m.key for m in page_slice]) if item
+    ]
+  else:
+    items = page_slice
+
+  return items, total_pages, total_items, has_more
+
+
+def _job_to_dict(job, fuzzers=None):
   """Return a dict of job items along with associated fuzzers."""
   result = job.to_dict()
   result['id'] = job.key.id()
   # Adding all associated fuzzers with each job.
-  fuzzers = data_types.Fuzzer.query()
+  if fuzzers is None:
+    fuzzers = data_types.Fuzzer.query()
   result['fuzzers'] = [
       fuzzer.name for fuzzer in fuzzers if job.name in fuzzer.jobs
   ]
@@ -161,21 +348,70 @@ def _job_to_dict(job):
 
 def get_results():
   """Get results for the jobs page."""
-
-  # Return jobs sorted alphabetically by name
-  query = datastore_query.Query(data_types.Job)
-  query.order('name', is_desc=False)
   params = dict(request.iterparams())
-  filters.add(query, params, FILTERS)
-
   page = helpers.cast(request.get('page', 1), int, "'page' is not an int.")
-  items, total_pages, total_items, has_more = query.fetch_page(
-      page=page, page_size=PAGE_SIZE, projection=None, more_limit=MORE_LIMIT)
+  keywords, field_filters, fuzzer_values = _extract_filters(params)
+
+  # Any empty list means contradictory top-level + keyword filters.
+  has_empty_filter = (
+      fuzzer_values == [] or
+      any(values == [] for values in field_filters.values()))
+  allowed_job_names = None
+  if not has_empty_filter and fuzzer_values is not None:
+    allowed_job_names = _get_fuzzer_job_names(fuzzer_values)
+    if not allowed_job_names:
+      has_empty_filter = True
+
+  if has_empty_filter:
+    items, total_pages, total_items, has_more = [], 0, 0, False
+  else:
+    # Return jobs sorted alphabetically by name
+    query = datastore_query.Query(data_types.Job)
+    query.order('name', is_desc=False)
+
+    for keyword in keywords:
+      query.filter('keywords', keyword)
+
+    multi_value_filters = []
+    for field, values in field_filters.items():
+      if values is None:
+        continue
+      if len(values) == 1:
+        query.filter(field, values[0])
+      else:
+        multi_value_filters.append((field, values))
+
+    multi_value_filters.sort(key=lambda pair: len(pair[1]))
+    branch_count = 1
+    post_filters = []
+    for field, values in multi_value_filters:
+      if branch_count * len(values) <= MAX_UNION_SUBQUERIES:
+        query.filter_in(field, values)
+        branch_count *= len(values)
+      else:
+        post_filters.append((field, set(values)))
+
+    if allowed_job_names is None and not post_filters:
+      items, total_pages, total_items, has_more = query.fetch_page(
+          page=page,
+          page_size=PAGE_SIZE,
+          projection=None,
+          more_limit=MORE_LIMIT)
+    else:
+      items, total_pages, total_items, has_more = _fetch_filtered_page(
+          query,
+          page=page,
+          page_size=PAGE_SIZE,
+          more_limit=MORE_LIMIT,
+          allowed_job_names=allowed_job_names,
+          post_filters=post_filters)
+
   helpers.log('Jobs', helpers.VIEW_OPERATION)
+  all_fuzzers = list(data_types.Fuzzer.query()) if items else []
 
   result = {
       'hasMore': has_more,
-      'items': [_job_to_dict(item) for item in items],
+      'items': [_job_to_dict(item, fuzzers=all_fuzzers) for item in items],
       'page': page,
       'pageSize': PAGE_SIZE,
       'totalItems': total_items,
@@ -195,9 +431,22 @@ class Handler(base_handler.Handler):
     templates = list(data_types.JobTemplate.query().order(
         data_types.JobTemplate.name))
     queues = get_queues()
-    fuzzers = [
-        fuzzer.name for fuzzer in data_types.Fuzzer.query(projection=['name'])
-    ]
+    platforms = get_filter_platforms()
+    projects = sorted({
+        job.project for job in data_types.Job.query(
+            projection=[data_types.Job.project], distinct=True) if job.project
+    })
+    base_os_versions = sorted({
+        job.base_os_version
+        for job in data_types.Job.query(
+            projection=[data_types.Job.base_os_version], distinct=True)
+        if job.base_os_version
+    })
+    template_names = [t.name for t in templates if t.name]
+    fuzzers = sorted(
+        fuzzer.name
+        for fuzzer in data_types.Fuzzer.query(projection=['name'])
+        if fuzzer.name)
     result, params = get_results()
 
     bucket = local_config.ProjectConfig().get('custom_builds.bucket')
@@ -212,9 +461,13 @@ class Handler(base_handler.Handler):
             'result': result,
             'templates': templates,
             'fieldValues': {
+                'base_os_versions': base_os_versions,
                 'csrf_token': form.generate_csrf_token(),
                 'fuzzers': fuzzers,
+                'platforms': platforms,
+                'projects': projects,
                 'queues': queues,
+                'templates': template_names,
                 'update_job_url': '/update-job',
                 'update_job_template_url': '/update-job-template',
                 'upload_info': upload_info,

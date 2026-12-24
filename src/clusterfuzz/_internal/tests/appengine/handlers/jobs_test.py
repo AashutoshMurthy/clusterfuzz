@@ -122,7 +122,9 @@ class JobsSearchTest(unittest.TestCase):
                   name,
                   environment_string,
                   description='',
-                  platform='LINUX'):
+                  platform='LINUX',
+                  templates=None,
+                  base_os_version=None):
     """Create a test job."""
     job = data_types.Job()
     job.name = name
@@ -130,9 +132,21 @@ class JobsSearchTest(unittest.TestCase):
       job.environment_string = environment_string
     job.platform = platform
     job.descripton = description
+    if templates:
+      job.templates = templates
+    if base_os_version is not None:
+      job.base_os_version = base_os_version
     job.put()
 
     return job
+
+  def _create_fuzzer(self, name, job_names):
+    """Create a test fuzzer."""
+    fuzzer = data_types.Fuzzer()
+    fuzzer.name = name
+    fuzzer.jobs = job_names
+    fuzzer.put()
+    return fuzzer
 
   def test_post(self):
     """Test post method."""
@@ -169,6 +183,265 @@ class JobsSearchTest(unittest.TestCase):
     self.assertListEqual(
         [job_asan.key.id(), job_ubsan.key.id()],
         [item['id'] for item in resp.json['items']])
+
+  def test_filter_by_platform(self):
+    """Test single, multi-select, subqueue, and keyword platform filters."""
+    self.mock.has_access.return_value = True
+
+    job_android = self._create_job(
+        'job_a_android', 'PROJECT_NAME = android\n', platform='ANDROID')
+    job_pixel7 = self._create_job(
+        'job_b_pixel7', 'PROJECT_NAME = android\n', platform='ANDROID:PIXEL7')
+    job_auto = self._create_job(
+        'job_c_auto', 'PROJECT_NAME = android\n', platform='ANDROID_AUTO')
+    self._create_job(
+        'job_d_linux', 'PROJECT_NAME = chromium\n', platform='LINUX')
+
+    resp = self.app.post_json('/', {'platform': 'android'})
+    self.assertListEqual([job_android.key.id()],
+                         [item['id'] for item in resp.json['items']])
+
+    resp = self.app.post_json('/', {
+        'platform': 'ANDROID,ANDROID:PIXEL7,ANDROID_AUTO',
+    })
+    self.assertListEqual(
+        [job_android.key.id(),
+         job_pixel7.key.id(),
+         job_auto.key.id()], [item['id'] for item in resp.json['items']])
+
+    resp = self.app.post_json('/', {'q': 'platform:android:pixel7'})
+    self.assertListEqual([job_pixel7.key.id()],
+                         [item['id'] for item in resp.json['items']])
+
+  def test_filter_by_project_template_and_base_os(self):
+    """Test project, template, and base_os_version multi-select filters."""
+    self.mock.has_access.return_value = True
+
+    job_1 = self._create_job(
+        'job_1',
+        'PROJECT_NAME = proj_a\n',
+        platform='LINUX',
+        templates=['libfuzzer', 'asan'],
+        base_os_version='ubuntu-20-04')
+    job_2 = self._create_job(
+        'job_2',
+        'PROJECT_NAME = proj_b\n',
+        platform='ANDROID',
+        templates=['afl', 'hwasan'],
+        base_os_version='ubuntu-24-04')
+    job_3 = self._create_job(
+        'job_3',
+        'PROJECT_NAME = proj_c\n',
+        platform='LINUX',
+        templates=['libfuzzer', 'msan'])
+
+    resp = self.app.post_json('/', {'project': 'proj_a,proj_c'})
+    self.assertListEqual([job_1.key.id(), job_3.key.id()],
+                         [item['id'] for item in resp.json['items']])
+
+    resp = self.app.post_json('/', {'template': 'afl,msan'})
+    self.assertListEqual([job_2.key.id(), job_3.key.id()],
+                         [item['id'] for item in resp.json['items']])
+
+    resp = self.app.post_json('/', {
+        'base_os_version': 'ubuntu-20-04,ubuntu-24-04',
+    })
+    self.assertListEqual([job_1.key.id(), job_2.key.id()],
+                         [item['id'] for item in resp.json['items']])
+
+    resp = self.app.post_json('/', {'q': 'template:libfuzzer project:proj_a'})
+    self.assertListEqual([job_1.key.id()],
+                         [item['id'] for item in resp.json['items']])
+
+  def test_filter_by_fuzzer_and_pagination(self):
+    """Test fuzzer filter with multi-select, platform combo, and pagination."""
+    self.mock.has_access.return_value = True
+
+    android_jobs = []
+    for idx in range(12):
+      android_jobs.append(
+          self._create_job(
+              f'job_android_{idx:02d}',
+              'PROJECT_NAME = android\n',
+              platform='ANDROID'))
+    linux_job = self._create_job(
+        'job_linux_00', 'PROJECT_NAME = chromium\n', platform='LINUX')
+
+    self._create_fuzzer('fuzzer_a', [j.name for j in android_jobs])
+    self._create_fuzzer('fuzzer_b', [linux_job.name])
+
+    resp = self.app.post_json('/', {'fuzzer': 'fuzzer_a', 'page': 1})
+    self.assertEqual(12, resp.json['totalItems'])
+    self.assertEqual(2, resp.json['totalPages'])
+    self.assertFalse(resp.json['hasMore'])
+    self.assertListEqual([j.key.id() for j in android_jobs[:10]],
+                         [item['id'] for item in resp.json['items']])
+
+    resp = self.app.post_json('/', {'fuzzer': 'fuzzer_a', 'page': 2})
+    self.assertListEqual([j.key.id() for j in android_jobs[10:]],
+                         [item['id'] for item in resp.json['items']])
+
+    resp = self.app.post_json('/', {
+        'fuzzer': 'fuzzer_a,fuzzer_b',
+        'platform': 'LINUX',
+    })
+    self.assertListEqual([linux_job.key.id()],
+                         [item['id'] for item in resp.json['items']])
+
+    resp = self.app.post_json('/', {'fuzzer': 'nonexistent_fuzzer'})
+    self.assertListEqual([], resp.json['items'])
+    self.assertEqual(0, resp.json['totalItems'])
+
+  def test_combined_filters_contradictions_and_post_filter_fallback(self):
+    """Test AND across filters, contradictions, and post-filter fallback."""
+    self.mock.has_access.return_value = True
+
+    job_match = self._create_job(
+        'alpha_hwasan',
+        'PROJECT_NAME = android\n',
+        platform='ANDROID',
+        templates=['libfuzzer'],
+        base_os_version='ubuntu-24-04')
+    self._create_job(
+        'beta_asan',
+        'PROJECT_NAME = chromium\n',
+        platform='LINUX',
+        templates=['afl'],
+        base_os_version='ubuntu-20-04')
+
+    resp = self.app.post_json(
+        '/', {
+            'platform': 'ANDROID,LINUX',
+            'project': 'android',
+            'template': 'libfuzzer,afl',
+            'base_os_version': 'ubuntu-24-04',
+            'q': 'hwasan',
+        })
+    self.assertListEqual([job_match.key.id()],
+                         [item['id'] for item in resp.json['items']])
+
+    # Contradictory param and keyword values return empty immediately.
+    resp = self.app.post_json('/', {
+        'platform': 'ANDROID',
+        'q': 'platform:LINUX',
+    })
+    self.assertListEqual([], resp.json['items'])
+
+    # Force post-filter fallback when union budget is exceeded.
+    with mock.patch.object(jobs, 'MAX_UNION_SUBQUERIES', 2):
+      resp = self.app.post_json(
+          '/', {
+              'platform': 'ANDROID,LINUX',
+              'project': 'android,chromium',
+              'template': 'libfuzzer,afl',
+              'base_os_version': 'ubuntu-24-04,ubuntu-20-04',
+          })
+      self.assertEqual(2, len(resp.json['items']))
+
+  def test_get_filter_platforms_includes_subqueues(self):
+    """Test platform filter list includes subqueue platforms from Datastore."""
+    self._create_job(
+        'job_pixel7', 'PROJECT_NAME = android\n', platform='ANDROID:PIXEL7')
+    self._create_job(
+        'job_pixel8', 'PROJECT_NAME = android\n', platform='ANDROID_X86:PIXEL8')
+
+    platforms = {
+        p['name']: p['display_name'] for p in jobs.get_filter_platforms()
+    }
+    self.assertEqual('Android', platforms['ANDROID'])
+    self.assertEqual('Android: PIXEL7', platforms['ANDROID:PIXEL7'])
+    self.assertEqual('Android (x86): PIXEL8', platforms['ANDROID_X86:PIXEL8'])
+
+  def test_get_handler_populates_filter_options_and_applies_params(self):
+    """Test GET /jobs populates all 5 filter option lists and filters items."""
+    self.mock.has_access.return_value = True
+    data_types.JobTemplate(
+        name='libfuzzer', environment_string='FOO = 1\n').put()
+    job_android = self._create_job(
+        'job_android_pixel7',
+        'PROJECT_NAME = android\n',
+        platform='ANDROID:PIXEL7',
+        templates=['libfuzzer'],
+        base_os_version='ubuntu-24-04')
+    self._create_job('job_linux', 'PROJECT_NAME = chromium\n', platform='LINUX')
+    self._create_fuzzer('libFuzzer', [job_android.name])
+
+    flaskapp = flask.Flask('testflask_get')
+    flaskapp.add_url_rule('/jobs', view_func=jobs.Handler.as_view('/jobs'))
+    get_app = webtest.TestApp(flaskapp)
+
+    rendered = {}
+
+    def fake_render(_, template, values, status=200):
+      rendered['template'] = template
+      rendered['values'] = values
+      rendered['status'] = status
+      return 'ok'
+
+    with (
+        mock.patch.object(jobs.Handler, 'render', fake_render),
+        mock.patch(
+            'clusterfuzz._internal.google_cloud_utils.storage.blobs_bucket',
+            return_value='test-bucket'),
+        mock.patch(
+            'libs.gcs.prepare_upload',
+            return_value=mock.MagicMock(_asdict=lambda: {})),
+        mock.patch('libs.form.generate_csrf_token', return_value='tok'),
+    ):
+      resp = get_app.get('/jobs?platform=ANDROID:PIXEL7&fuzzer=libFuzzer')
+
+    self.assertEqual(200, resp.status_int)
+    self.assertEqual('jobs.html', rendered['template'])
+    values = rendered['values']
+    self.assertListEqual([job_android.key.id()],
+                         [item['id'] for item in values['result']['items']])
+    fv = values['fieldValues']
+    self.assertIn('ANDROID:PIXEL7', [p['name'] for p in fv['platforms']])
+    self.assertEqual(['android', 'chromium'], fv['projects'])
+    self.assertEqual(['libfuzzer'], fv['templates'])
+    self.assertEqual(['ubuntu-24-04'], fv['base_os_versions'])
+    self.assertEqual(['libFuzzer'], fv['fuzzers'])
+
+
+class JobsFilterHelpersTest(unittest.TestCase):
+  """Pure unit tests for jobs filter parsing and formatting helpers."""
+
+  def test_parse_multi_value(self):
+    """Test parsing comma-separated strings and sequences."""
+    # pylint: disable=protected-access
+    self.assertEqual([], jobs._parse_multi_value(None))
+    self.assertEqual([], jobs._parse_multi_value(' , , '))
+    self.assertEqual(['ANDROID', 'ANDROID_AUTO'],
+                     jobs._parse_multi_value(
+                         'android, ANDROID_AUTO, android', uppercase=True))
+    self.assertEqual(['a', 'b', 'c'], jobs._parse_multi_value(['a,b', 'c',
+                                                               'a']))
+
+  def test_extract_filters(self):
+    """Test extracting top-level params and keyword field filters."""
+    # pylint: disable=protected-access
+    keywords, field_filters, fuzzers = jobs._extract_filters({
+        'q': 'hwasan platform:android,android:pixel7 fuzzer:libFuzzer',
+        'project': 'android',
+        'template': 'libfuzzer,afl',
+    })
+    self.assertEqual(['hwasan'], keywords)
+    self.assertEqual(['ANDROID', 'ANDROID:PIXEL7'], field_filters['platform'])
+    self.assertEqual(['android'], field_filters['project'])
+    self.assertEqual(['libfuzzer', 'afl'], field_filters['templates'])
+    self.assertIsNone(field_filters['base_os_version'])
+    self.assertEqual(['libFuzzer'], fuzzers)
+
+  def test_format_platform_display_name(self):
+    """Test formatting base platforms and subqueues."""
+    # pylint: disable=protected-access
+    self.assertEqual('Android', jobs._format_platform_display_name('ANDROID'))
+    self.assertEqual('Android: PIXEL6',
+                     jobs._format_platform_display_name('ANDROID:PIXEL6'))
+    self.assertEqual('Android (x86): PIXEL8',
+                     jobs._format_platform_display_name('ANDROID_X86:PIXEL8'))
+    self.assertEqual('CUSTOM_OS',
+                     jobs._format_platform_display_name('CUSTOM_OS'))
 
 
 @test_utils.with_cloud_emulators('datastore')
